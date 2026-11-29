@@ -304,6 +304,8 @@ Topics: `{prefix}/status`, `{prefix}/event/{ceid}`, `{prefix}/alarm/{alid}`, `{p
 
 Proto at `api/grpc/proto/secsgem.proto`. 7 unary RPCs + 1 server-streaming (events).
 
+Messages are encoded as JSON, not protobuf: clients must send `Content-Type: application/grpc+json`. In Go, use `grpc.CallContentSubtype("json")` with a JSON codec registered under the name `json` (importing `api/grpc` registers one). Clients generated from the proto file with the default protobuf encoding are not supported.
+
 ### Modbus TCP
 
 ```go
