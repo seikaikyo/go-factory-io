@@ -1,7 +1,7 @@
 # 單一事件展開值上限、Studio 主動訊息讀取、gRPC JSON 編解碼器
 
 - **type**: fix
-- **status**: in-progress
+- **status**: completed
 - **建立日期**: 2026-11-29
 
 ## 背景
