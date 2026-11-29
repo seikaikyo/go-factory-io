@@ -87,7 +87,7 @@ func runSimulator(logger *slog.Logger) {
 	apiToken := fs.String("api-token", "",
 		"Bearer token for read access to the REST/gRPC API (env "+security.EnvAPIToken+")")
 	apiWriteToken := fs.String("api-write-token", "",
-		"Bearer token for PUT /api/ec and POST /api/command (env "+security.EnvAPIWriteToken+"); "+
+		"Bearer token for PUT /api/ec, POST /api/command and the gRPC write RPCs (env "+security.EnvAPIWriteToken+"); "+
 			"without it the write endpoints stay closed")
 	corsOrigins := fs.String("cors-origin", "",
 		"Comma-separated browser origin allowlist (env "+security.EnvCORSOrigins+"); empty = same-origin only")
@@ -119,7 +119,7 @@ func runSimulator(logger *slog.Logger) {
 		}
 	}
 	if writeToken == "" {
-		logger.Warn("No write token configured; PUT /api/ec and POST /api/command are closed",
+		logger.Warn("No write token configured; PUT /api/ec, POST /api/command and the gRPC write RPCs are closed",
 			"set", security.EnvAPIWriteToken)
 	}
 
@@ -188,7 +188,8 @@ func runSimulator(logger *slog.Logger) {
 	// Phase 4: gRPC server
 	var grpcServer *grpcapi.Server
 	if *grpcAddr != "" {
-		grpcServer = grpcapi.NewServer(eq.Session(), eq.Handler(), logger, readToken)
+		grpcServer = grpcapi.NewServerWithAuth(eq.Session(), eq.Handler(), logger,
+			grpcapi.Auth{ReadToken: readToken, WriteToken: writeToken})
 		go func() {
 			if err := grpcServer.Serve(*grpcAddr); err != nil {
 				logger.Error("gRPC server error", "error", err)

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dashfactory/go-factory-io/pkg/driver/gem"
+	"github.com/dashfactory/go-factory-io/pkg/security"
 	"github.com/dashfactory/go-factory-io/pkg/transport/hsms"
 
 	"google.golang.org/grpc"
@@ -22,11 +23,12 @@ import (
 
 // Server implements the gRPC SECSGEMService.
 type Server struct {
-	handler     *gem.Handler
-	session     *hsms.Session
-	logger      *slog.Logger
-	bearerToken string
-	grpcServer  *grpc.Server
+	handler    *gem.Handler
+	session    *hsms.Session
+	logger     *slog.Logger
+	auth       Auth
+	openWrites bool // NewServer with no token: every RPC stays open
+	grpcServer *grpc.Server
 
 	// Event streaming
 	streamMu sync.Mutex
@@ -39,17 +41,35 @@ type eventMsg struct {
 	Data      interface{}
 }
 
-// NewServer creates a gRPC server for SECS/GEM.
-func NewServer(session *hsms.Session, handler *gem.Handler, logger *slog.Logger, bearerToken string) *Server {
+// Auth configures bearer-token authorization for the gRPC API, with the same
+// two scopes as the REST API.
+//
+//   - ReadToken grants the read RPCs.
+//   - WriteToken grants SetEquipmentConstant and ExecuteCommand and implies
+//     read access.
+//
+// Leaving WriteToken empty closes the write RPCs entirely. With no token at
+// all the read RPCs are served unauthenticated, which callers must restrict
+// to loopback binds (see security.RequireTokenForListen).
+type Auth struct {
+	ReadToken  string
+	WriteToken string
+}
+
+// Enabled reports whether any token is configured.
+func (a Auth) Enabled() bool { return a.ReadToken != "" || a.WriteToken != "" }
+
+// NewServerWithAuth creates a gRPC server with separate read and write scopes.
+func NewServerWithAuth(session *hsms.Session, handler *gem.Handler, logger *slog.Logger, auth Auth) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	s := &Server{
-		handler:     handler,
-		session:     session,
-		logger:      logger,
-		bearerToken: bearerToken,
-		streams:     make(map[chan eventMsg]struct{}),
+		handler: handler,
+		session: session,
+		logger:  logger,
+		auth:    auth,
+		streams: make(map[chan eventMsg]struct{}),
 	}
 
 	// Register event hooks for streaming
@@ -69,6 +89,15 @@ func NewServer(session *hsms.Session, handler *gem.Handler, logger *slog.Logger,
 	return s
 }
 
+// NewServer creates a gRPC server for SECS/GEM where one bearer token grants
+// every RPC. With an empty token every RPC is served unauthenticated. Use
+// NewServerWithAuth to keep the read token away from the write RPCs.
+func NewServer(session *hsms.Session, handler *gem.Handler, logger *slog.Logger, bearerToken string) *Server {
+	s := NewServerWithAuth(session, handler, logger, Auth{ReadToken: bearerToken, WriteToken: bearerToken})
+	s.openWrites = bearerToken == ""
+	return s
+}
+
 // Serve starts the gRPC server on the given address.
 func (s *Server) Serve(addr string) error {
 	ln, err := net.Listen("tcp", addr)
@@ -76,15 +105,7 @@ func (s *Server) Serve(addr string) error {
 		return fmt.Errorf("grpc: listen %s: %w", addr, err)
 	}
 
-	opts := []grpc.ServerOption{}
-	if s.bearerToken != "" {
-		opts = append(opts,
-			grpc.UnaryInterceptor(s.unaryAuthInterceptor()),
-			grpc.StreamInterceptor(s.streamAuthInterceptor()),
-		)
-	}
-
-	s.grpcServer = grpc.NewServer(opts...)
+	s.grpcServer = grpc.NewServer(s.serverOptions()...)
 	RegisterSECSGEMServiceServer(s.grpcServer, s)
 
 	s.logger.Info("gRPC server listening", "address", addr)
@@ -99,6 +120,17 @@ func (s *Server) Stop() {
 }
 
 // --- Auth Interceptors ---
+
+func (s *Server) serverOptions() []grpc.ServerOption {
+	opts := []grpc.ServerOption{}
+	if s.auth.Enabled() {
+		opts = append(opts,
+			grpc.UnaryInterceptor(s.unaryAuthInterceptor()),
+			grpc.StreamInterceptor(s.streamAuthInterceptor()),
+		)
+	}
+	return opts
+}
 
 func (s *Server) unaryAuthInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
@@ -118,18 +150,51 @@ func (s *Server) streamAuthInterceptor() grpc.StreamServerInterceptor {
 	}
 }
 
-func (s *Server) checkAuth(ctx context.Context) error {
+func bearerFromContext(ctx context.Context) (string, error) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return status.Error(codes.Unauthenticated, "missing metadata")
+		return "", status.Error(codes.Unauthenticated, "missing metadata")
 	}
 	values := md.Get("authorization")
 	if len(values) == 0 {
-		return status.Error(codes.Unauthenticated, "missing authorization")
+		return "", status.Error(codes.Unauthenticated, "missing authorization")
 	}
-	expected := "Bearer " + s.bearerToken
-	if values[0] != expected {
+	presented, ok := security.BearerToken(values[0])
+	if !ok {
+		return "", status.Error(codes.Unauthenticated, "invalid bearer token")
+	}
+	return presented, nil
+}
+
+// checkAuth admits the read or the write token. CompareToken is constant time.
+func (s *Server) checkAuth(ctx context.Context) error {
+	presented, err := bearerFromContext(ctx)
+	if err != nil {
+		return err
+	}
+	if !security.CompareToken(s.auth.ReadToken, presented) &&
+		!security.CompareToken(s.auth.WriteToken, presented) {
 		return status.Error(codes.Unauthenticated, "invalid bearer token")
+	}
+	return nil
+}
+
+// authorizeWrite admits only the write token to the RPCs that change
+// equipment state, and refuses them outright when no write token is set.
+func (s *Server) authorizeWrite(ctx context.Context) error {
+	if s.openWrites {
+		return nil
+	}
+	if s.auth.WriteToken == "" {
+		return status.Error(codes.PermissionDenied, "write RPCs are closed: no write token configured")
+	}
+	presented, err := bearerFromContext(ctx)
+	if err != nil {
+		return err
+	}
+	if !security.CompareToken(s.auth.WriteToken, presented) {
+		s.logger.Warn("gRPC write denied")
+		return status.Error(codes.PermissionDenied, "write scope required")
 	}
 	return nil
 }
@@ -198,7 +263,10 @@ func (s *Server) ListEquipmentConstants(_ context.Context, _ *ListECRequest) (*L
 	return &ListECResponse{Constants: result}, nil
 }
 
-func (s *Server) SetEquipmentConstant(_ context.Context, req *SetECRequest) (*SetECResponse, error) {
+func (s *Server) SetEquipmentConstant(ctx context.Context, req *SetECRequest) (*SetECResponse, error) {
+	if err := s.authorizeWrite(ctx); err != nil {
+		return nil, err
+	}
 	var val interface{}
 	if err := json.Unmarshal([]byte(req.Value), &val); err != nil {
 		val = req.Value // Use as string if not valid JSON
@@ -210,7 +278,10 @@ func (s *Server) SetEquipmentConstant(_ context.Context, req *SetECRequest) (*Se
 	return &SetECResponse{Success: true}, nil
 }
 
-func (s *Server) ExecuteCommand(_ context.Context, req *ExecuteCommandRequest) (*ExecuteCommandResponse, error) {
+func (s *Server) ExecuteCommand(ctx context.Context, req *ExecuteCommandRequest) (*ExecuteCommandResponse, error) {
+	if err := s.authorizeWrite(ctx); err != nil {
+		return nil, err
+	}
 	if req.Command == "" {
 		return nil, status.Error(codes.InvalidArgument, "command is required")
 	}
