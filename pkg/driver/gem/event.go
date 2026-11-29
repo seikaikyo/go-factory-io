@@ -48,6 +48,12 @@ const (
 	MaxReportDefinitions = 1000
 	// MaxVIDsPerReport caps the variable IDs in a single report.
 	MaxVIDsPerReport = 256
+	// MaxEventReportValues caps the values one collection event expands to:
+	// the VID counts of all its linked reports added together. Every value
+	// becomes one item in each S6F11 the event sends, so without this cap a
+	// host could link one 256-VID report 1000 times and make every event
+	// carry 256,000 items. 4096 allows 16 full-size reports per event.
+	MaxEventReportValues = 4096
 )
 
 // DefineReport creates or replaces a report definition.
@@ -61,7 +67,8 @@ func (em *EventManager) DefineReport(rptid uint32, vids []uint32) {
 }
 
 // ErrReportSpace is returned by ApplyReportDefinitions when the request
-// would exceed MaxReportDefinitions or MaxVIDsPerReport.
+// would exceed MaxReportDefinitions or MaxVIDsPerReport, or grow a linked
+// event past MaxEventReportValues.
 var ErrReportSpace = errors.New("gem: report definitions exceed the equipment limit")
 
 // ApplyReportDefinitions applies the definitions of one S2F33 in order: a
@@ -70,7 +77,9 @@ var ErrReportSpace = errors.New("gem: report definitions exceed the equipment li
 // MaxVIDsPerReport VIDs, or the table would hold more than
 // MaxReportDefinitions reports afterwards, nothing is written and
 // ErrReportSpace is returned. Replacing or deleting an existing report never
-// counts as growth, so a full table can still be edited.
+// counts as growth, so a full table can still be edited. A redefinition that
+// grows an event linked to the report past MaxEventReportValues is refused
+// too, so the per-event cap holds whichever of S2F33 and S2F35 comes first.
 func (em *EventManager) ApplyReportDefinitions(defs []ReportDef) error {
 	em.mu.Lock()
 	defer em.mu.Unlock()
@@ -96,6 +105,16 @@ func (em *EventManager) ApplyReportDefinitions(defs []ReportDef) error {
 	}
 	if count > MaxReportDefinitions {
 		return ErrReportSpace
+	}
+	next := make(map[uint32]int, len(defs))
+	for _, d := range defs {
+		next[d.RPTID] = len(d.VIDs)
+	}
+	for _, ce := range em.events {
+		after := em.eventValues(ce.ReportIDs, next)
+		if after > MaxEventReportValues && after > em.eventValues(ce.ReportIDs, nil) {
+			return ErrReportSpace
+		}
 	}
 
 	for _, d := range defs {
@@ -172,6 +191,72 @@ func (em *EventManager) LinkEventReport(ceid uint32, rptids []uint32) error {
 	}
 	ce.ReportIDs = rptids
 	return nil
+}
+
+// EventLink is one CEID-to-reports link from S2F35.
+type EventLink struct {
+	CEID   uint32
+	RPTIDs []uint32
+}
+
+// ErrEventSpace is returned by ApplyEventLinks when a link would expand its
+// event past MaxEventReportValues.
+var ErrEventSpace = errors.New("gem: linked reports exceed the per-event value limit")
+
+// ApplyEventLinks applies the links of one S2F35. Repeated RPTIDs in a link
+// are dropped, keeping the first occurrence order. A link naming an unknown
+// CEID or RPTID is skipped, as LinkEventReport refuses it. The request is all
+// or nothing: if any link would expand its event past MaxEventReportValues,
+// nothing is linked and ErrEventSpace is returned.
+func (em *EventManager) ApplyEventLinks(links []EventLink) error {
+	em.mu.Lock()
+	defer em.mu.Unlock()
+
+	apply := make([]EventLink, 0, len(links))
+	for _, l := range links {
+		if _, ok := em.events[l.CEID]; !ok {
+			continue
+		}
+		seen := make(map[uint32]bool, len(l.RPTIDs))
+		rptids := make([]uint32, 0, len(l.RPTIDs))
+		known := true
+		for _, id := range l.RPTIDs {
+			if _, ok := em.reports[id]; !ok {
+				known = false
+				break
+			}
+			if !seen[id] {
+				seen[id] = true
+				rptids = append(rptids, id)
+			}
+		}
+		if !known {
+			continue
+		}
+		if em.eventValues(rptids, nil) > MaxEventReportValues {
+			return ErrEventSpace
+		}
+		apply = append(apply, EventLink{CEID: l.CEID, RPTIDs: rptids})
+	}
+	for _, l := range apply {
+		em.events[l.CEID].ReportIDs = l.RPTIDs
+	}
+	return nil
+}
+
+// eventValues counts the values an event linked to rptids expands to. A
+// report in override counts with that many VIDs instead of its stored ones.
+// Callers hold em.mu.
+func (em *EventManager) eventValues(rptids []uint32, override map[uint32]int) int {
+	n := 0
+	for _, id := range rptids {
+		if v, ok := override[id]; ok {
+			n += v
+		} else if r, ok := em.reports[id]; ok {
+			n += len(r.VIDs)
+		}
+	}
+	return n
 }
 
 // --- Enable/Disable Events (S2F37) ---

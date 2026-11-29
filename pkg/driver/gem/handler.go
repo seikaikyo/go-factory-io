@@ -542,6 +542,7 @@ func (h *Handler) handleS2F35(msg *hsms.Message) (*secs2.Item, error) {
 			return secs2.NewBinary([]byte{lrackInsufficientSpace}), nil
 		}
 	}
+	var links []EventLink
 	for _, link := range linkList.Items() {
 		if link.Format() != secs2.FormatList || link.Len() < 2 {
 			continue
@@ -561,7 +562,10 @@ func (h *Handler) handleS2F35(msg *hsms.Message) (*secs2.Item, error) {
 			}
 			rptids[i] = uint32(ids[0])
 		}
-		h.events.LinkEventReport(ceid, rptids)
+		links = append(links, EventLink{CEID: ceid, RPTIDs: rptids})
+	}
+	if err := h.events.ApplyEventLinks(links); err != nil {
+		return secs2.NewBinary([]byte{lrackInsufficientSpace}), nil
 	}
 
 	return secs2.NewBinary([]byte{0x00}), nil // LRACK: 0 = accepted
