@@ -1,6 +1,7 @@
 package gem
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 )
@@ -36,6 +37,19 @@ func NewEventManager() *EventManager {
 
 // --- Report Management (S2F33) ---
 
+// Limits on the report definitions a host can store through S2F33. SEMI E5
+// leaves the capacity to the equipment and answers a request beyond it with
+// DRACK 1 (insufficient space). The worst case these allow is about
+// 1000 reports x 256 VIDs x 4 bytes, roughly 1 MB, which keeps a host that
+// keeps sending S2F33 from growing the process without bound while staying
+// well above what a real equipment specification defines.
+const (
+	// MaxReportDefinitions caps the number of reports defined at once.
+	MaxReportDefinitions = 1000
+	// MaxVIDsPerReport caps the variable IDs in a single report.
+	MaxVIDsPerReport = 256
+)
+
 // DefineReport creates or replaces a report definition.
 func (em *EventManager) DefineReport(rptid uint32, vids []uint32) {
 	em.mu.Lock()
@@ -44,6 +58,54 @@ func (em *EventManager) DefineReport(rptid uint32, vids []uint32) {
 		RPTID: rptid,
 		VIDs:  vids,
 	}
+}
+
+// ErrReportSpace is returned by ApplyReportDefinitions when the request
+// would exceed MaxReportDefinitions or MaxVIDsPerReport.
+var ErrReportSpace = errors.New("gem: report definitions exceed the equipment limit")
+
+// ApplyReportDefinitions applies the definitions of one S2F33 in order: a
+// definition with VIDs creates or replaces its report, one with no VIDs
+// deletes it. The request is all or nothing: if any report carries more than
+// MaxVIDsPerReport VIDs, or the table would hold more than
+// MaxReportDefinitions reports afterwards, nothing is written and
+// ErrReportSpace is returned. Replacing or deleting an existing report never
+// counts as growth, so a full table can still be edited.
+func (em *EventManager) ApplyReportDefinitions(defs []ReportDef) error {
+	em.mu.Lock()
+	defer em.mu.Unlock()
+
+	count := len(em.reports)
+	present := make(map[uint32]bool, len(defs))
+	for _, d := range defs {
+		if len(d.VIDs) > MaxVIDsPerReport {
+			return ErrReportSpace
+		}
+		was, seen := present[d.RPTID]
+		if !seen {
+			_, was = em.reports[d.RPTID]
+		}
+		now := len(d.VIDs) > 0
+		switch {
+		case now && !was:
+			count++
+		case !now && was:
+			count--
+		}
+		present[d.RPTID] = now
+	}
+	if count > MaxReportDefinitions {
+		return ErrReportSpace
+	}
+
+	for _, d := range defs {
+		if len(d.VIDs) == 0 {
+			delete(em.reports, d.RPTID)
+			continue
+		}
+		em.reports[d.RPTID] = &ReportDef{RPTID: d.RPTID, VIDs: d.VIDs}
+	}
+	return nil
 }
 
 // DeleteReport removes a report definition.

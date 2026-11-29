@@ -458,6 +458,13 @@ func (h *Handler) handleS2F29(msg *hsms.Message) (*secs2.Item, error) {
 	return secs2.NewList(items...), nil
 }
 
+// SEMI E5 acknowledge codes for a define or link request the equipment has no
+// room for: DRACK 1 and LRACK 1 are both "Denied, insufficient space".
+const (
+	drackInsufficientSpace = 0x01
+	lrackInsufficientSpace = 0x01
+)
+
 // S2F33 -> S2F34: Define Report
 func (h *Handler) handleS2F33(msg *hsms.Message) (*secs2.Item, error) {
 	body, err := secs2.Decode(msg.Data)
@@ -477,6 +484,8 @@ func (h *Handler) handleS2F33(msg *hsms.Message) (*secs2.Item, error) {
 		return secs2.NewBinary([]byte{0x00}), nil
 	}
 
+	// Parse the whole message first so a request over the limit writes nothing.
+	var defs []ReportDef
 	for _, rptDef := range reportList.Items() {
 		if rptDef.Format() != secs2.FormatList || rptDef.Len() < 2 {
 			continue
@@ -489,8 +498,11 @@ func (h *Handler) handleS2F33(msg *hsms.Message) (*secs2.Item, error) {
 
 		vidList := rptDef.ItemAt(1)
 		if vidList.Len() == 0 {
-			h.events.DeleteReport(rptid)
+			defs = append(defs, ReportDef{RPTID: rptid}) // delete
 			continue
+		}
+		if vidList.Len() > MaxVIDsPerReport {
+			return secs2.NewBinary([]byte{drackInsufficientSpace}), nil
 		}
 
 		vids := make([]uint32, vidList.Len())
@@ -501,7 +513,10 @@ func (h *Handler) handleS2F33(msg *hsms.Message) (*secs2.Item, error) {
 			}
 			vids[i] = uint32(ids[0])
 		}
-		h.events.DefineReport(rptid, vids)
+		defs = append(defs, ReportDef{RPTID: rptid, VIDs: vids})
+	}
+	if err := h.events.ApplyReportDefinitions(defs); err != nil {
+		return secs2.NewBinary([]byte{drackInsufficientSpace}), nil
 	}
 
 	return secs2.NewBinary([]byte{0x00}), nil // DRACK: 0 = accepted
@@ -520,6 +535,13 @@ func (h *Handler) handleS2F35(msg *hsms.Message) (*secs2.Item, error) {
 
 	// body: L,2 { DATAID, L,n { L,2 { CEID, L,m { RPTID... } } } }
 	linkList := body.ItemAt(1)
+	// A link longer than the report limit can only repeat RPTIDs; refuse the
+	// whole message before linking anything.
+	for _, link := range linkList.Items() {
+		if link.Format() == secs2.FormatList && link.Len() >= 2 && link.ItemAt(1).Len() > MaxReportDefinitions {
+			return secs2.NewBinary([]byte{lrackInsufficientSpace}), nil
+		}
+	}
 	for _, link := range linkList.Items() {
 		if link.Format() != secs2.FormatList || link.Len() < 2 {
 			continue
