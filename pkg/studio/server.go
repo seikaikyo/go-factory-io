@@ -84,6 +84,11 @@ type Server struct {
 	host     *simulator.Host
 	equip    *existingsim.Equipment
 
+	// Host drain: drainStop ends the goroutine that reads the host's
+	// unsolicited messages, drainDone is closed once it has returned.
+	drainStop context.CancelFunc
+	drainDone chan struct{}
+
 	// WebSocket clients
 	clientsMu sync.RWMutex
 	clients   map[*websocket.Conn]struct{}
@@ -262,12 +267,46 @@ func (s *Server) ConnectHost(ctx context.Context, addr string) error {
 	if err := s.host.Connect(ctx); err != nil {
 		return fmt.Errorf("studio: connect host: %w", err)
 	}
+	s.startHostDrain(ctx)
 	s.logger.Info("Studio host connected", "addr", addr)
 	return nil
 }
 
+// startHostDrain reads and discards the messages the equipment sends the host
+// unprompted, such as S6F11 event reports. Nothing else in the studio reads
+// them, and left alone they fill the host session's inbound queue and stay
+// in memory. The goroutine ends when ctx ends, the host session closes, or
+// StopAll is called.
+func (s *Server) startHostDrain(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	s.drainStop, s.drainDone = cancel, done
+	host := s.host
+	go func() {
+		defer close(done)
+		defer cancel()
+		// ReceiveMessage does not watch the session, so end ctx with it.
+		go func() {
+			select {
+			case <-host.Session().Done():
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		for {
+			if _, err := host.ReceiveMessage(ctx); err != nil {
+				return
+			}
+		}
+	}()
+}
+
 // StopAll stops both host and equipment.
 func (s *Server) StopAll() {
+	if s.drainStop != nil {
+		s.drainStop()
+		<-s.drainDone
+	}
 	if s.host != nil {
 		s.host.Close()
 	}
