@@ -17,6 +17,12 @@ const ORIGINS: Record<string, string> = Object.fromEntries(
     }),
 );
 
+// 只轉這個前端實際呼叫的 alias 與路徑前綴（路徑第一段）：studio.js 的 API_BASE 是
+// /api/backend/api/factory/api/v1/equipment/studio，chat.js 也走同一個 API_BASE。
+// 2026-11-29 紅軍實測：少了這份白名單與下面的路徑檢查時，?alias=api&path=任意路徑
+// 會帶著 ORIGIN_KEY 打到後端任何路徑（smart-factory-demo 同一支代理早已補上）
+const ALLOWED_PREFIXES: Record<string, readonly string[]> = { api: ["factory"] };
+
 const PASS_REQUEST = ["content-type", "accept", "accept-language", "authorization", "cookie", "x-api-key", "x-passcode", "x-requested-with"];
 const PASS_RESPONSE = ["content-type", "content-disposition", "etag", "last-modified"];
 
@@ -33,16 +39,31 @@ export default async function handler(req: IncomingMessage & { query?: Record<st
   const q = req.query ?? {};
   const alias = String(q.alias ?? "");
   const rawPath = Array.isArray(q.path) ? q.path.join("/") : String(q.path ?? "");
-  const parts = rawPath.split("/").filter(Boolean).map(encodeURIComponent);
-  const origin = ORIGINS[alias];
-  if (!origin) {
+  // 結尾斜線要留著。FastAPI 的 redirect_slashes 會把少一個斜線的路徑 307 轉到
+  // 正規形式，而 Location 不在 PASS_RESPONSE 裡（放它進去會把後端網址洩到瀏覽器），
+  // 所以那個轉址無處可去，整條路等於不通。
+  const trailing = rawPath.endsWith("/") ? "/" : "";
+  const segments = rawPath.split("/").filter(Boolean);
+  // 直接呼叫函式時 path 不經 rewrite，. 與 .. 會被 new URL() 解析成上一層、跳出來源網址的
+  // 路徑前綴；反斜線與編碼過的斜線（%2F、%5C）一併擋掉
+  if (/\\|%2f|%5c/i.test(rawPath) || segments.some((p) => p === "." || p === "..")) {
+    res.statusCode = 400;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ detail: "invalid path" }));
+    return;
+  }
+  const parts = segments.map(encodeURIComponent);
+  // 查表用 hasOwn，constructor、__proto__ 這類原型鏈上的名稱才不會被當成 alias
+  const allowed = Object.hasOwn(ALLOWED_PREFIXES, alias) ? ALLOWED_PREFIXES[alias] : undefined;
+  const origin = allowed && Object.hasOwn(ORIGINS, alias) ? ORIGINS[alias] : undefined;
+  if (!allowed || !origin || !allowed.includes(segments[0] ?? "")) {
     res.statusCode = 404;
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ detail: "unknown backend" }));
     return;
   }
   const incoming = new URL(req.url ?? "/", "http://local");
-  const url = new URL(`${origin}/${parts.join("/")}`);
+  const url = new URL(`${origin}/${parts.join("/")}${trailing}`);
   const search = new URLSearchParams(incoming.search);
   search.delete("alias");
   search.delete("path");
