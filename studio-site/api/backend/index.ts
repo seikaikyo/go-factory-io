@@ -23,7 +23,12 @@ const ORIGINS: Record<string, string> = Object.fromEntries(
 // 會帶著 ORIGIN_KEY 打到後端任何路徑（smart-factory-demo 同一支代理早已補上）
 const ALLOWED_PREFIXES: Record<string, readonly string[]> = { api: ["factory"] };
 
-const PASS_REQUEST = ["content-type", "accept", "accept-language", "authorization", "cookie", "x-api-key", "x-passcode", "x-requested-with"];
+// 只轉前端用得到的方法。TRACE、CONNECT 會讓 fetch 丟出沒接住的例外，PROPFIND 這類方法原本會帶著
+// ORIGIN_KEY 轉到後端，一律在轉送前回 405
+const ALLOWED_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+
+// 不轉 cookie：後端 factory 模組不讀 cookie，原樣轉送會把瀏覽器的 cookie（含部署保護的 _vercel_jwt）送出去
+const PASS_REQUEST = ["content-type", "accept", "accept-language", "authorization", "x-api-key", "x-passcode", "x-requested-with"];
 const PASS_RESPONSE = ["content-type", "content-disposition", "etag", "last-modified"];
 
 function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -36,6 +41,14 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
 }
 
 export default async function handler(req: IncomingMessage & { query?: Record<string, string | string[]> }, res: ServerResponse) {
+  const method = req.method ?? "GET";
+  if (!ALLOWED_METHODS.includes(method)) {
+    res.statusCode = 405;
+    res.setHeader("allow", ALLOWED_METHODS.join(", "));
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ detail: "method not allowed" }));
+    return;
+  }
   const q = req.query ?? {};
   const alias = String(q.alias ?? "");
   const rawPath = Array.isArray(q.path) ? q.path.join("/") : String(q.path ?? "");
@@ -79,7 +92,6 @@ export default async function handler(req: IncomingMessage & { query?: Record<st
   const xff = req.headers["x-forwarded-for"];
   if (typeof xff === "string") headers.set("x-forwarded-for", xff);
 
-  const method = req.method ?? "GET";
   const abort = new AbortController();
   const init: RequestInit = { method, headers, redirect: "manual", signal: abort.signal };
   if (method !== "GET" && method !== "HEAD") init.body = await readBody(req);
@@ -91,8 +103,7 @@ export default async function handler(req: IncomingMessage & { query?: Record<st
     const v = upstream.headers.get(h);
     if (v) res.setHeader(h, v);
   }
-  const cookies = upstream.headers.getSetCookie();
-  if (cookies.length) res.setHeader("set-cookie", cookies);
+  // 上游的 Set-Cookie 不回瀏覽器：後端 factory 模組不發 cookie，照轉會讓後端能替整個上層網域種 cookie
   if (!upstream.body) {
     res.end();
     return;
