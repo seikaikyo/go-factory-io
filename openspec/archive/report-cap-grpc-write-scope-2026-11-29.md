@@ -1,7 +1,7 @@
 # S2F33 報表定義上限與 gRPC 寫入權杖
 
 - **type**: fix
-- **status**: proposed
+- **status**: completed
 - **建立日期**: 2026-11-29
 
 ## 背景
