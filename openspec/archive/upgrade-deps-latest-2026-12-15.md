@@ -1,7 +1,7 @@
 ---
 title: 相依套件升到最新版，不等 7 天（2026-12-15 第二輪）
 type: chore
-status: in-progress
+status: completed
 ---
 
 ## 變更內容
