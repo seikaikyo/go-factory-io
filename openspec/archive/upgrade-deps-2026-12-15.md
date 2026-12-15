@@ -1,7 +1,7 @@
 ---
 title: 相依套件補升級到最新穩定版（2026-12-15）
 type: chore
-status: in-progress
+status: completed
 ---
 
 ## 變更內容
