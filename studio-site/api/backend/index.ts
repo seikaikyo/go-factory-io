@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { canaryChannel, flatHeaders, readCanary, recordCanaryEvent, sendCanaryAlert, STUDIO_SENTRY_DSN } from "../_canary.js";
+import { biteFromNode } from "../_canary-follow.js";
 
 /* 後端只收代理流量。瀏覽器打同源 /api/backend/<alias>/<path>，
    vercel.json 的 rewrite 把它改寫成 /api/backend?alias=&path= 進到這裡
@@ -53,7 +54,10 @@ export default async function handler(req: IncomingMessage & { query?: Record<st
     const path = `/api/backend/${String(q0.alias ?? "")}/${Array.isArray(q0.path) ? q0.path.join("/") : String(q0.path ?? "")}`.split(canary).join("[canary]");
     const ip = hdrs["x-real-ip"] ?? "";
     const ua = hdrs["user-agent"] ?? "";
-    await recordCanaryEvent({ kind: "canary", channel, ip, chain: hdrs["x-forwarded-for"] ?? "", method, path, ua }, canary);
+    const { actor, cookie } = await biteFromNode(hdrs);
+    await recordCanaryEvent({ kind: "canary", channel, ip, chain: hdrs["x-forwarded-for"] ?? "", method, path, ua, actor }, canary);
+    // 之後 1 小時跟著記（_canary-follow.ts）；下面的轉送不會蓋掉 set-cookie
+    if (cookie) res.setHeader("set-cookie", cookie);
     await sendCanaryAlert(STUDIO_SENTRY_DSN, { via: channel, path, ip }, { method, ua: ua.split(canary).join("[canary]") });
   }
   if (!ALLOWED_METHODS.includes(method)) {

@@ -43,13 +43,15 @@ export function flatHeaders(req: IncomingMessage): Record<string, string | undef
 }
 
 export interface CanaryEvent {
-  kind: "decoy" | "canary";
+  kind: "decoy" | "canary" | "follow";
   channel: string;
   ip: string;
   chain: string;
   method: string;
   path: string;
   ua: string;
+  /** 雜湊編號（_canary-follow.ts），follow 一定要有 */
+  actor?: string;
 }
 
 // 紀錄寫進 redteam 資料庫的 canary.events。CANARY_DB_URL 只能呼叫 canary.record()，
@@ -61,7 +63,7 @@ let sql: ReturnType<typeof neon> | null = null;
 let windowStart = 0;
 let sentInWindow = 0;
 
-/** 寫一列紀錄。失敗不影響回應，也不記錯誤內容（連線字串可能出現在錯誤訊息裡）；查詢字串不存。 */
+/** 寫一列紀錄。失敗不影響回應，也不記錯誤內容（連線字串可能出現在錯誤訊息裡）；查詢字串只有 follow 存。 */
 export async function recordCanaryEvent(e: CanaryEvent, canary: string): Promise<void> {
   const url = (process.env.CANARY_DB_URL ?? "").trim();
   if (!url) return;
@@ -78,8 +80,8 @@ export async function recordCanaryEvent(e: CanaryEvent, canary: string): Promise
   const ua = mask(e.ua);
   try {
     await sql.query(
-      "select canary.record($1, $2, $3, $4, $5, $6, $7, $8)",
-      [SITE, e.kind, e.channel, e.ip, e.chain, e.method, mask(e.path), ua],
+      "select canary.record($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+      [SITE, e.kind, e.channel, e.ip, e.chain, e.method, mask(e.path), ua, e.actor ?? ""],
       { fetchOptions: { signal: AbortSignal.timeout(RECORD_TIMEOUT_MS) } },
     );
   } catch {

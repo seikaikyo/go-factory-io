@@ -1,10 +1,13 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { decoyEnv, readCanary, recordCanaryEvent } from "./_canary.js";
+import { decoyEnv, flatHeaders, readCanary, recordCanaryEvent } from "./_canary.js";
+import { biteFromNode } from "./_canary-follow.js";
 
 /* /.env 誘餌。vercel.json 把 /.env 改寫到這裡，回一份假的設定檔，有金絲雀才放 API_KEY。
    每次被讀都先寫一列紀錄。 */
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   const canary = readCanary(process.env.SCANNER_CANARY, process.env.ORIGIN_KEY ?? "");
+  // 咬到了：帶雜湊編號記錄，之後 1 小時靠 cookie 跟著記（_canary-follow.ts）
+  const { actor, cookie } = await biteFromNode(flatHeaders(req));
   await recordCanaryEvent({
     kind: "decoy",
     channel: "",
@@ -14,7 +17,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     method: req.method ?? "GET",
     path: "/.env",
     ua: String(req.headers["user-agent"] ?? ""),
+    actor,
   }, canary);
+  if (cookie) res.setHeader("set-cookie", cookie);
   res.statusCode = 200;
   res.setHeader("content-type", "text/plain; charset=utf-8");
   res.setHeader("cache-control", "no-store");
