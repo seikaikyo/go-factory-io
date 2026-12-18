@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { canaryChannel, flatHeaders, readCanary, recordCanaryEvent, sendCanaryAlert, STUDIO_SENTRY_DSN } from "../_canary.js";
 
 /* 後端只收代理流量。瀏覽器打同源 /api/backend/<alias>/<path>，
    vercel.json 的 rewrite 把它改寫成 /api/backend?alias=&path= 進到這裡
@@ -42,6 +43,19 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
 
 export default async function handler(req: IncomingMessage & { query?: Record<string, string | string[]> }, res: ServerResponse) {
   const method = req.method ?? "GET";
+  // 金絲雀判斷放在所有檢查之前：撿到誘餌的人多半亂猜路徑，會在白名單那關就被 404 擋下
+  const canary = readCanary(process.env.SCANNER_CANARY, process.env.ORIGIN_KEY ?? "");
+  const hdrs = flatHeaders(req);
+  const rawUrl = req.url ?? "";
+  const channel = canaryChannel(canary, hdrs, rawUrl.includes("?") ? rawUrl.slice(rawUrl.indexOf("?")) : "");
+  if (channel) {
+    const q0 = req.query ?? {};
+    const path = `/api/backend/${String(q0.alias ?? "")}/${Array.isArray(q0.path) ? q0.path.join("/") : String(q0.path ?? "")}`.split(canary).join("[canary]");
+    const ip = hdrs["x-real-ip"] ?? "";
+    const ua = hdrs["user-agent"] ?? "";
+    await recordCanaryEvent({ kind: "canary", channel, ip, chain: hdrs["x-forwarded-for"] ?? "", method, path, ua }, canary);
+    await sendCanaryAlert(STUDIO_SENTRY_DSN, { via: channel, path, ip }, { method, ua: ua.split(canary).join("[canary]") });
+  }
   if (!ALLOWED_METHODS.includes(method)) {
     res.statusCode = 405;
     res.setHeader("allow", ALLOWED_METHODS.join(", "));

@@ -1,6 +1,7 @@
 {
   "functions": { "api/backend/**/*.ts": { "maxDuration": 120 } },
   "rewrites": [
+    { "source": "/.env", "destination": "/api/decoy-env" },
     { "source": "/api/backend/:alias/:path*", "destination": "/api/backend?alias=:alias&path=:path*" }
   ],
   "redirects": [

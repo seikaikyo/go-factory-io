@@ -1,0 +1,136 @@
+import { randomUUID } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import { neon } from "@neondatabase/serverless";
+
+/* 前端金絲雀。值在 Vercel 環境變數 SCANNER_CANARY，不寫進原始碼：寫死等於公開的告警按鈕。
+   誘餌 /.env 把它放進 API_KEY，有人撿走拿來打代理時，比對命中就寫紀錄並告警。
+   檔名底線開頭，Vercel 不會把它當成端點。 */
+
+const SITE = "studio";
+// Sentry DSN 是公開值，index.html 的前端設定已經寫明；這個站沒有伺服器端的 DSN 環境變數
+export const STUDIO_SENTRY_DSN = "https://f20f38aa717c78d4354aaa31ddc35fc0@o4511162203766784.ingest.us.sentry.io/4512056327405568";
+const CANARY_HEADERS = ["authorization", "x-api-key", "x-origin-key"] as const;
+
+/** 讀金絲雀。太短或跟真的 ORIGIN_KEY 一樣就當成沒設，誘餌絕不能外露真金鑰。 */
+export function readCanary(raw: string | undefined, realKey: string): string {
+  const value = (raw ?? "").trim();
+  if (value.length < 32) return "";
+  if (realKey && value === realKey.trim()) return "";
+  return value;
+}
+
+/** 誘餌內容。沒有金絲雀就不給 API_KEY 那一行，不放預設值。 */
+export function decoyEnv(canary: string, apiBase: string): string {
+  const lines = ["APP_ENV=production", "LOG_LEVEL=info", `API_BASE_URL=${apiBase}`];
+  if (canary) lines.push(`API_KEY=${canary}`);
+  return `${lines.join("\n")}\n`;
+}
+
+/** 金絲雀出現在哪個管道，沒出現回空字串。 */
+export function canaryChannel(canary: string, headers: Record<string, string | undefined>, search: string): string {
+  if (!canary) return "";
+  for (const name of CANARY_HEADERS) {
+    if ((headers[name] ?? "").includes(canary)) return name;
+  }
+  return search.includes(canary) ? "query" : "";
+}
+
+/** Node 的標頭值可能是陣列，攤平成字串方便比對。 */
+export function flatHeaders(req: IncomingMessage): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(req.headers)) out[k] = Array.isArray(v) ? v.join(", ") : v;
+  return out;
+}
+
+export interface CanaryEvent {
+  kind: "decoy" | "canary";
+  channel: string;
+  ip: string;
+  chain: string;
+  method: string;
+  path: string;
+  ua: string;
+}
+
+// 紀錄寫進 redteam 資料庫的 canary.events。CANARY_DB_URL 只能呼叫 canary.record()，
+// 外洩了最多多寫幾列。資料庫閒置會暫停，第一筆要等它醒來，所以給 8 秒。
+// 每個執行個體每分鐘最多送 60 次，免得有人連送把資料庫一直叫醒、吃光免費方案的運算時數。
+const RECORD_TIMEOUT_MS = 8000;
+const MAX_PER_MINUTE = 60;
+let sql: ReturnType<typeof neon> | null = null;
+let windowStart = 0;
+let sentInWindow = 0;
+
+/** 寫一列紀錄。失敗不影響回應，也不記錯誤內容（連線字串可能出現在錯誤訊息裡）；查詢字串不存。 */
+export async function recordCanaryEvent(e: CanaryEvent, canary: string): Promise<void> {
+  const url = (process.env.CANARY_DB_URL ?? "").trim();
+  if (!url) return;
+  const now = Date.now();
+  if (now - windowStart >= 60_000) {
+    windowStart = now;
+    sentInWindow = 0;
+  }
+  if (sentInWindow >= MAX_PER_MINUTE) return;
+  sentInWindow += 1;
+  sql ??= neon(url);
+  // 金絲雀的值不進紀錄，對方把它塞在識別字串或路徑裡也一樣
+  const mask = (s: string) => (canary ? s.split(canary).join("[canary]") : s);
+  const ua = mask(e.ua);
+  try {
+    await sql.query(
+      "select canary.record($1, $2, $3, $4, $5, $6, $7, $8)",
+      [SITE, e.kind, e.channel, e.ip, e.chain, e.method, mask(e.path), ua],
+      { fetchOptions: { signal: AbortSignal.timeout(RECORD_TIMEOUT_MS) } },
+    );
+  } catch {
+    // 吞掉
+  }
+}
+
+// 告警：函式端沒有 Sentry SDK，直接用 envelope 端點送一則事件。
+// 每個執行個體 15 分鐘最多一則，否則知道值的人能靠連送把信箱灌爆。
+const ALERT_INTERVAL_MS = 15 * 60 * 1000;
+let lastAlertAt = 0;
+
+/** 送金絲雀告警。訊息跟其他站一致，每日巡檢靠這個字串認金絲雀告警。 */
+export async function sendCanaryAlert(dsn: string, tags: { via: string; path: string; ip: string }, extra: { method: string; ua: string }): Promise<void> {
+  const now = Date.now();
+  if (now - lastAlertAt < ALERT_INTERVAL_MS) return;
+  lastAlertAt = now;
+  try {
+    // DSN 格式 https://<公開金鑰>@<主機>/<路徑前綴>/<專案編號>
+    const d = new URL(dsn);
+    const segs = d.pathname.split("/").filter(Boolean);
+    const projectId = segs.pop();
+    if (!d.username || !projectId) return;
+    const endpoint = `${d.protocol}//${d.host}${segs.length ? `/${segs.join("/")}` : ""}/api/${projectId}/envelope/`;
+    const eventId = randomUUID().replace(/-/g, "");
+    const cut = (s: string) => s.slice(0, 199);
+    const payload = JSON.stringify({
+      event_id: eventId,
+      timestamp: now / 1000,
+      platform: "node",
+      level: "error",
+      environment: "production",
+      message: "scanner_watch canary-used",
+      tags: { canary: SITE, via: cut(tags.via), path: cut(tags.path), ip: cut(tags.ip) },
+      extra: { method: extra.method, ua: extra.ua.slice(0, 200) },
+    });
+    const body = [
+      JSON.stringify({ event_id: eventId, sent_at: new Date(now).toISOString(), dsn }),
+      JSON.stringify({ type: "event", length: Buffer.byteLength(payload), content_type: "application/json" }),
+      payload,
+    ].join("\n") + "\n";
+    await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-sentry-envelope",
+        "x-sentry-auth": `Sentry sentry_version=7, sentry_key=${d.username}, sentry_client=${SITE}-canary/1.0`,
+      },
+      body,
+      signal: AbortSignal.timeout(2000),
+    });
+  } catch {
+    // 告警失敗不影響回應
+  }
+}
