@@ -52,6 +52,8 @@ export interface CanaryEvent {
   ua: string;
   /** 雜湊編號（_canary-follow.ts），follow 一定要有 */
   actor?: string;
+  /** 國家兩碼（Vercel 的 x-vercel-ip-country），攻擊路線頁顯示國旗用 */
+  country?: string;
 }
 
 // 紀錄寫進 redteam 資料庫的 canary.events。CANARY_DB_URL 只能呼叫 canary.record()，
@@ -80,8 +82,8 @@ export async function recordCanaryEvent(e: CanaryEvent, canary: string): Promise
   const ua = mask(e.ua);
   try {
     await sql.query(
-      "select canary.record($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-      [SITE, e.kind, e.channel, e.ip, e.chain, e.method, mask(e.path), ua, e.actor ?? ""],
+      "select canary.record($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+      [SITE, e.kind, e.channel, e.ip, e.chain, e.method, mask(e.path), ua, e.actor ?? "", (e.country ?? "").toUpperCase()],
       { fetchOptions: { signal: AbortSignal.timeout(RECORD_TIMEOUT_MS) } },
     );
   } catch {
