@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { neon } from "@neondatabase/serverless";
 
@@ -86,6 +86,45 @@ export async function recordCanaryEvent(e: CanaryEvent, canary: string): Promise
     );
   } catch {
     // 吞掉
+    return;
+  }
+  if (e.kind !== "follow") await inBackground(notifyBite(e.ua));
+}
+
+type Background = { waitUntil?: (p: Promise<unknown>) => void };
+
+/** 通知放到回應之後跑（Vercel 的 waitUntil），不讓誘餌回應等它；本機沒有就直接等 */
+async function inBackground(p: Promise<void>): Promise<void> {
+  const ctx = (globalThis as Record<symbol, { get?: () => Background | undefined } | undefined>)[
+    Symbol.for("@vercel/request-context")
+  ]?.get?.();
+  if (ctx?.waitUntil) ctx.waitUntil(p);
+  else await p;
+}
+
+
+// 真的咬餌時通知戰情頁。只送站名與時間並簽章；要不要處理由戰情頁決定。演練與自我檢測不送。失敗吞掉。
+const BITE_ENDPOINT = "https://sec.seikai.dev/api/internal/canary-bite";
+// 有人連續掃誘餌時不要每一筆都通知
+const NOTIFY_GAP_MS = 10_000;
+let lastNotify = 0;
+
+async function notifyBite(ua: string): Promise<void> {
+  const key = (process.env.CANARY_ACTOR_KEY ?? "").trim();
+  if (!key || ua.startsWith("owner-canary-trip-test") || ua === "trace-demo-security-self-check") return;
+  const ts = Date.now();
+  if (ts - lastNotify < NOTIFY_GAP_MS) return;
+  lastNotify = ts;
+  const sig = createHmac("sha256", key).update(`bite\n${SITE}\n${ts}`).digest("hex");
+  try {
+    await fetch(BITE_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Canary-Sig": sig },
+      body: JSON.stringify({ site: SITE, ts }),
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch {
+    // 通知失敗只少一次雲端分析，紀錄已經寫進去了
   }
 }
 
