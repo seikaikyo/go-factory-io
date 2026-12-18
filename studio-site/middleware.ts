@@ -47,11 +47,12 @@ export default async function middleware(request: Request, context?: RequestCont
   return pass();
 }
 
-// 靜態檔不經過：打包後的 /assets/、平台的 /_vercel/、圖片、字型、樣式、favicon。
+// 靜態檔不經過：打包後的 /assets/、平台的 /_vercel/、圖片、字型、樣式、腳本、favicon、manifest。
+// 腳本也排除：根目錄的 js（service worker、workbox、頁面腳本）每次瀏覽都會載入，不是攻擊路徑。
 // runtime 要寫明：專案建立早於 2026-09-01 時，Vercel CLI 63.1.2 不寫就當 edge
 export const config = {
   runtime: "nodejs",
   matcher: [
-    "/((?!assets/|_vercel/|favicon\\.ico|.*\\.(?:png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|css|map)$).*)",
+    "/((?!assets/|_vercel/|favicon\\.ico|.*\\.(?:png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|css|map|js|mjs|webmanifest)$).*)",
   ],
 };
