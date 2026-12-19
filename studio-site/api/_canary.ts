@@ -75,7 +75,9 @@ const EXTRA_HEADERS: Record<string, string> = {
   "x-vercel-ip-country-region": "region",
   "x-vercel-ip-timezone": "timezone",
 };
-const PLATFORM_HEADER = /^(x-vercel-|x-forwarded-|x-middleware-|x-invoke-|x-invocation-id$|x-real-ip$|forwarded$|x-matched-path$)/;
+// 站台在部署設定裡加的回應安全標頭，平台也會帶進函式收到的請求標頭，一併拿掉
+const PLATFORM_HEADER =
+  /^(x-vercel-|x-forwarded-|x-middleware-|x-invoke-|x-invocation-id$|x-real-ip$|forwarded$|x-matched-path$|content-security-policy$|permissions-policy$|referrer-policy$|x-content-type-options$|x-frame-options$|strict-transport-security$|x-xss-protection$|cross-origin-|date$)/;
 const EXTRA_MAX = 120;
 
 function canaryExtra(h: Record<string, string | undefined>, mask: (v: string) => string): Record<string, string> {
