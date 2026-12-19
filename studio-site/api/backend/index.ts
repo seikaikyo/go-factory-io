@@ -25,9 +25,18 @@ const ORIGINS: Record<string, string> = Object.fromEntries(
 // 會帶著 ORIGIN_KEY 打到後端任何路徑（smart-factory-demo 同一支代理早已補上）
 const ALLOWED_PREFIXES: Record<string, readonly string[]> = { api: ["factory"] };
 
-// 只轉前端用得到的方法。TRACE、CONNECT 會讓 fetch 丟出沒接住的例外，PROPFIND 這類方法原本會帶著
-// ORIGIN_KEY 轉到後端，一律在轉送前回 405
-const ALLOWED_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
+// 只轉前端用得到的方法，其他一律在轉送前回 405
+const ALLOWED_METHODS = ["GET", "HEAD", "POST"];
+
+// 前端實際呼叫的完整路徑與方法（studio.js、chat.js 的 apiGet、apiPost），其餘回 404
+const STUDIO = "factory/api/v1/equipment/studio";
+const ALLOWED_PATHS: Record<string, readonly string[]> = {
+  [`${STUDIO}/state`]: ["GET", "HEAD"],
+  [`${STUDIO}/trace`]: ["GET", "HEAD"],
+  [`${STUDIO}/report`]: ["GET", "HEAD"],
+  [`${STUDIO}/send`]: ["POST"],
+  [`${STUDIO}/reset`]: ["POST"],
+};
 
 // 不轉 cookie：後端 factory 模組不讀 cookie，原樣轉送會把瀏覽器的 cookie（含部署保護的 _vercel_jwt）送出去
 const PASS_REQUEST = ["content-type", "accept", "accept-language", "authorization", "x-api-key", "x-passcode", "x-requested-with"];
@@ -91,6 +100,21 @@ export default async function handler(req: IncomingMessage & { query?: Record<st
     res.statusCode = 404;
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ detail: "unknown backend" }));
+    return;
+  }
+  const joined = segments.join("/");
+  const methods = Object.hasOwn(ALLOWED_PATHS, joined) ? ALLOWED_PATHS[joined] : undefined;
+  if (!methods) {
+    res.statusCode = 404;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ detail: "unknown backend" }));
+    return;
+  }
+  if (!methods.includes(method)) {
+    res.statusCode = 405;
+    res.setHeader("allow", methods.join(", "));
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ detail: "method not allowed" }));
     return;
   }
   const incoming = new URL(req.url ?? "/", "http://local");

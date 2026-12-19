@@ -1,4 +1,4 @@
-import { canaryChannel, readCanary, recordCanaryEvent } from "./api/_canary.js";
+import { canaryChannel, readCanary, recordCanaryEvent, sendCanaryAlert, STUDIO_SENTRY_DSN } from "./api/_canary.js";
 import { actorId, cookieActor, hasMarks, isMarked, mark, shouldMark } from "./api/_canary-follow.js";
 
 /* Vercel Routing Middleware（不依框架，專案根目錄的 middleware.ts）。頁面是靜態檔，
@@ -19,12 +19,32 @@ export default async function middleware(request: Request, context?: RequestCont
   const ua = h.get("user-agent") ?? "";
   const p = url.pathname;
   const toBackend = p === "/api/backend" || p.startsWith("/api/backend/");
-  const isBite = p === "/.env" || p === "/api/decoy-env"
-    || (toBackend && canaryChannel(canary, Object.fromEntries(h), url.search) !== "");
+  const channel = canaryChannel(canary, Object.fromEntries(h), url.search);
+  const isBite = p === "/.env" || p === "/api/decoy-env" || (toBackend && channel !== "");
   if (isBite) {
     // 函式那邊的記憶體這裡看不到，在 middleware 自己的記憶體也標一次：不留 cookie 的工具
     // 落在同一個 middleware 執行個體時也跟得到
     if (shouldMark(ua)) mark(await actorId(h, ip));
+    return pass();
+  }
+  if (channel) {
+    // 頁面或其他不經轉送函式的路徑帶著金絲雀：函式看不到，這裡自己記錄、告警，再照常放行。
+    // 路徑不含查詢字串（金絲雀可能就在裡面）
+    const actor = await actorId(h, ip);
+    if (shouldMark(ua)) mark(actor);
+    await recordCanaryEvent({
+      kind: "canary",
+      channel,
+      ip,
+      chain: h.get("x-forwarded-for") ?? "",
+      method: request.method,
+      path: p,
+      ua,
+      actor,
+      country: h.get("x-vercel-ip-country") ?? "",
+      headers: Object.fromEntries(h),
+    }, canary);
+    await sendCanaryAlert(STUDIO_SENTRY_DSN, { via: channel, path: p, ip }, { method: request.method, ua: ua.split(canary).join("[canary]") });
     return pass();
   }
   // 沒被標記的請求：cookie 不對、記憶體也沒有標記，就不算雜湊直接放行
