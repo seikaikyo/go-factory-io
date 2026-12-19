@@ -19,6 +19,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     ua: String(req.headers["user-agent"] ?? ""),
     actor,
     country: String(req.headers["x-vercel-ip-country"] ?? ""),
+    headers: flatHeaders(req),
   }, canary);
   if (cookie) res.setHeader("set-cookie", cookie);
   res.statusCode = 200;

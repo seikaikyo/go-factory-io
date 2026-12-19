@@ -54,6 +54,49 @@ export interface CanaryEvent {
   actor?: string;
   /** 國家兩碼（Vercel 的 x-vercel-ip-country），攻擊路線頁顯示國旗用 */
   country?: string;
+  /** 請求標頭（flatHeaders 的結果），只取白名單 */
+  headers?: Record<string, string | undefined>;
+}
+
+// 紀錄附帶的請求資訊（白名單，帶憑證的標頭不收），值先遮掉金絲雀再截長度。
+const EXTRA_HEADERS: Record<string, string> = {
+  accept: "accept",
+  "accept-language": "accept_language",
+  "accept-encoding": "accept_encoding",
+  "sec-fetch-site": "sec_fetch_site",
+  "sec-fetch-mode": "sec_fetch_mode",
+  "sec-fetch-dest": "sec_fetch_dest",
+  "sec-ch-ua": "sec_ch_ua",
+  "sec-ch-ua-platform": "sec_ch_ua_platform",
+  "sec-ch-ua-mobile": "sec_ch_ua_mobile",
+  "upgrade-insecure-requests": "upgrade_insecure_requests",
+  referer: "referer",
+  "signature-agent": "signature_agent",
+  "x-vercel-ip-country-region": "region",
+  "x-vercel-ip-timezone": "timezone",
+};
+const PLATFORM_HEADER = /^(x-vercel-|x-forwarded-|x-middleware-|x-invoke-|x-invocation-id$|x-real-ip$|forwarded$|x-matched-path$)/;
+const EXTRA_MAX = 120;
+
+function canaryExtra(h: Record<string, string | undefined>, mask: (v: string) => string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, key] of Object.entries(EXTRA_HEADERS)) {
+    const v = h[name];
+    if (v) out[key] = mask(v).slice(0, EXTRA_MAX);
+  }
+  const city = h["x-vercel-ip-city"];
+  if (city) {
+    let decoded = city;
+    try {
+      decoded = decodeURIComponent(city);
+    } catch {
+      // 編碼壞掉就存原樣
+    }
+    out.city = decoded.slice(0, EXTRA_MAX);
+  }
+  const names = Object.keys(h).filter((n) => !PLATFORM_HEADER.test(n));
+  if (names.length > 0) out.header_names = mask(names.join(",")).slice(0, 300);
+  return out;
 }
 
 // 紀錄寫進 redteam 資料庫的 canary.events。CANARY_DB_URL 只能呼叫 canary.record()，
@@ -82,8 +125,12 @@ export async function recordCanaryEvent(e: CanaryEvent, canary: string): Promise
   const ua = mask(e.ua);
   try {
     await sql.query(
-      "select canary.record($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-      [SITE, e.kind, e.channel, e.ip, e.chain, e.method, mask(e.path), ua, e.actor ?? "", (e.country ?? "").toUpperCase()],
+      "select canary.record($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)",
+      [
+        SITE, e.kind, e.channel, e.ip, e.chain, e.method, mask(e.path), ua, e.actor ?? "",
+        (e.country ?? "").toUpperCase(),
+        JSON.stringify(e.headers ? canaryExtra(e.headers, mask) : {}),
+      ],
       { fetchOptions: { signal: AbortSignal.timeout(RECORD_TIMEOUT_MS) } },
     );
   } catch {

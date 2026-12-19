@@ -55,7 +55,7 @@ export default async function handler(req: IncomingMessage & { query?: Record<st
     const ip = hdrs["x-real-ip"] ?? "";
     const ua = hdrs["user-agent"] ?? "";
     const { actor, cookie } = await biteFromNode(hdrs);
-    await recordCanaryEvent({ kind: "canary", channel, ip, chain: hdrs["x-forwarded-for"] ?? "", method, path, ua, actor, country: hdrs["x-vercel-ip-country"] ?? "" }, canary);
+    await recordCanaryEvent({ kind: "canary", channel, ip, chain: hdrs["x-forwarded-for"] ?? "", method, path, ua, actor, country: hdrs["x-vercel-ip-country"] ?? "", headers: hdrs }, canary);
     // 之後 1 小時跟著記（_canary-follow.ts）；下面的轉送不會蓋掉 set-cookie
     if (cookie) res.setHeader("set-cookie", cookie);
     await sendCanaryAlert(STUDIO_SENTRY_DSN, { via: channel, path, ip }, { method, ua: ua.split(canary).join("[canary]") });
