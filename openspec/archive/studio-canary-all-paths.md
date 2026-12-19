@@ -1,7 +1,7 @@
 ---
 title: studio 金絲雀看全部路徑、代理只轉前端用到的路徑
 type: security
-status: in-progress
+status: completed
 date: 2026-12-19
 ---
 
